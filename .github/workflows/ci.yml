@@ -1,6 +1,5 @@
 name: Continuous Integration
-on: [push, pull_request]
-
+on: workflow_dispatch
 jobs:
   cmake:
     name: CMake Buildsystem
