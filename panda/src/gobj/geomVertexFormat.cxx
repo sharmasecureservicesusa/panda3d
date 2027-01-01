@@ -364,15 +364,13 @@ void GeomVertexFormat::
 remove_empty_arrays() {
   nassertv(!is_registered());
 
-  Arrays orig_arrays;
-  orig_arrays.swap(_arrays);
-  Arrays::const_iterator ai;
-  for (ai = orig_arrays.begin(); ai != orig_arrays.end(); ++ai) {
-    GeomVertexArrayFormat *array_format = (*ai);
+  Arrays new_arrays;
+  for (PT(GeomVertexArrayFormat) &array_format : _arrays) {
     if (array_format->get_num_columns() != 0) {
-      _arrays.push_back(array_format);
+      new_arrays.push_back(std::move(array_format));
     }
   }
+  _arrays = std::move(new_arrays);
 }
 
 /**
@@ -382,9 +380,8 @@ remove_empty_arrays() {
 size_t GeomVertexFormat::
 get_num_columns() const {
   size_t num_columns = 0;
-  Arrays::const_iterator ai;
-  for (ai = _arrays.begin(); ai != _arrays.end(); ++ai) {
-    num_columns += (*ai)->get_num_columns();
+  for (GeomVertexArrayFormat *array_format : _arrays) {
+    num_columns += array_format->get_num_columns();
   }
   return num_columns;
 }
@@ -394,12 +391,11 @@ get_num_columns() const {
  */
 const GeomVertexColumn *GeomVertexFormat::
 get_column(size_t i) const {
-  Arrays::const_iterator ai;
-  for (ai = _arrays.begin(); ai != _arrays.end(); ++ai) {
-    if (i < (size_t)(*ai)->get_num_columns()) {
-      return (*ai)->get_column(i);
+  for (GeomVertexArrayFormat *array_format : _arrays) {
+    if (i < (size_t)array_format->get_num_columns()) {
+      return array_format->get_column(i);
     }
-    i -= (*ai)->get_num_columns();
+    i -= array_format->get_num_columns();
   }
 
   return nullptr;
@@ -410,12 +406,11 @@ get_column(size_t i) const {
  */
 const InternalName *GeomVertexFormat::
 get_column_name(size_t i) const {
-  Arrays::const_iterator ai;
-  for (ai = _arrays.begin(); ai != _arrays.end(); ++ai) {
-    if (i < (size_t)(*ai)->get_num_columns()) {
-      return (*ai)->get_column(i)->get_name();
+  for (GeomVertexArrayFormat *array_format : _arrays) {
+    if (i < (size_t)array_format->get_num_columns()) {
+      return array_format->get_column(i)->get_name();
     }
-    i -= (*ai)->get_num_columns();
+    i -= array_format->get_num_columns();
   }
 
   return nullptr;
@@ -717,7 +712,7 @@ do_register() {
   nassertv(_columns_by_name.empty());
 
   Arrays orig_arrays;
-  orig_arrays.swap(_arrays);
+  std::swap(orig_arrays, _arrays);
   Arrays::const_iterator ai;
   for (ai = orig_arrays.begin(); ai != orig_arrays.end(); ++ai) {
     CPT(GeomVertexArrayFormat) array_format = (*ai);
@@ -725,15 +720,9 @@ do_register() {
       array_format = GeomVertexArrayFormat::register_format(array_format);
     }
 
-    // Let's keep arrays with nonzero stride but no used columns; they're
-    // needed to preserve the isomorphic nature of matching formats.  But
-    // we'll toss arrays with 0 stride, which add nothing of value and only
-    // cause problems later.
-    if (array_format->get_stride() == 0) {
-      gobj_cat.warning()
-        << "Dropping empty array from GeomVertexFormat.\n";
-      continue;
-    }
+    // Arrays with a zero stride have already been dropped by
+    // Registry::register_format().
+    nassertd(array_format->get_stride() != 0) continue;
 
     int array = (int)_arrays.size();
     _arrays.push_back((GeomVertexArrayFormat *)array_format.p());
@@ -1054,6 +1043,22 @@ register_format(GeomVertexFormat *format) {
   // reference count and is not added into the map below, it will be
   // automatically deleted when this function returns.
   PT(GeomVertexFormat) pt_format = format;
+
+  // Let's keep arrays with nonzero stride but no used columns; they're needed
+  // to preserve the isomorphic nature of matching formats.  But we'll toss
+  // arrays with 0 stride, which add nothing of value and only cause problems
+  // later.  This must happen before the format goes into the set, since doing
+  // it afterwards would change the sort order of a format already in the set.
+  for (Arrays::iterator ai = format->_arrays.begin();
+       ai != format->_arrays.end();) {
+    if ((*ai)->get_stride() == 0) {
+      gobj_cat.warning()
+        << "Dropping empty array from GeomVertexFormat.\n";
+      ai = format->_arrays.erase(ai);
+    } else {
+      ++ai;
+    }
+  }
 
   GeomVertexFormat *new_format;
   {

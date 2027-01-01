@@ -22,9 +22,14 @@
 PyObject *Extension<Ramfile>::
 read(size_t length) {
   size_t data_length = _this->get_data_size();
-  const char *data = _this->_data.data() + _this->_pos;
-  length = std::min(length, data_length - _this->_pos);
-  _this->_pos = std::min(_this->_pos + length, data_length);
+  if (_this->_pos >= data_length) {
+    // The data pointer may have been moved past the end of the data.
+    length = 0;
+  } else {
+    length = std::min(length, data_length - _this->_pos);
+  }
+  const char *data = _this->_data.data() + std::min(_this->_pos, data_length);
+  _this->_pos += length;
 
   return PyBytes_FromStringAndSize((char *)data, length);
 }
@@ -60,6 +65,8 @@ readlines() {
 
     PyList_Append(lst, py_line);
     Py_DECREF(py_line);
+
+    line = _this->readline();
   }
 
   return lst;
@@ -72,6 +79,30 @@ readlines() {
 PyObject *Extension<Ramfile>::
 get_data() const {
   return PyBytes_FromStringAndSize(_this->_data.data(), _this->_data.size());
+}
+
+/**
+ *
+ */
+PyObject *Extension<Ramfile>::
+__getstate__() const {
+  PyObject *state = PyTuple_New(2);
+  PyTuple_SET_ITEM(state, 0, get_data());
+  PyTuple_SET_ITEM(state, 1, PyLong_FromSize_t(_this->tell()));
+  return state;
+}
+
+/**
+ *
+ */
+void Extension<Ramfile>::
+__setstate__(PyObject *state) {
+  char *str;
+  Py_ssize_t len;
+  if (PyBytes_AsStringAndSize(PyTuple_GET_ITEM(state, 0), &str, &len) >= 0) {
+    _this->_data = std::string(str, len);
+  }
+  _this->seek(PyLong_AsSize_t(PyTuple_GET_ITEM(state, 1)));
 }
 
 #endif

@@ -31,6 +31,8 @@
 #include "adaptiveLru.h"
 #include "asyncFuture.h"
 
+#include <functional>
+
 class TextureContext;
 class SamplerContext;
 class GeomContext;
@@ -82,7 +84,7 @@ PUBLISHED:
   int get_num_queued_textures() const;
   int get_num_prepared_textures() const;
 
-  TextureContext *prepare_texture_now(Texture *tex, int view,
+  TextureContext *prepare_texture_now(Texture *tex,
                                       GraphicsStateGuardianBase *gsg);
 
   void enqueue_sampler(const SamplerState &sampler);
@@ -160,6 +162,10 @@ PUBLISHED:
                             GraphicsStateGuardianBase *gsg);
 
 public:
+  typedef std::function<void (GraphicsStateGuardianBase *gsg)> EnqueuedCall;
+
+  void enqueue_call(EnqueuedCall &&call);
+
   /**
    * This is a handle to an enqueued object, from which the result can be
    * obtained upon completion.
@@ -281,6 +287,7 @@ private:
   Buffers _prepared_shader_buffers;
   pvector<BufferContext *> _released_shader_buffers;
   EnqueuedShaderBuffers _enqueued_shader_buffers;
+  pvector<EnqueuedCall> _enqueued_calls;
 
   BufferCache _vertex_buffer_cache;
   BufferCacheLRU _vertex_buffer_cache_lru;

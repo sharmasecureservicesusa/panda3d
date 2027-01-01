@@ -32,8 +32,8 @@ TypeHandle AsyncTaskManager::_type_handle;
  *
  */
 AsyncTaskManager::
-AsyncTaskManager(const string &name) :
-  Namable(name),
+AsyncTaskManager(std::string name) :
+  Namable(std::move(name)),
   _lock("AsyncTaskManager::_lock"),
   _num_tasks(0),
   _clock(ClockObject::get_global_clock()),
@@ -126,9 +126,20 @@ get_task_chain(int n) const {
  * it instead.
  */
 AsyncTaskChain *AsyncTaskManager::
-make_task_chain(const string &name) {
+make_task_chain(std::string name) {
   MutexHolder holder(_lock);
-  return do_make_task_chain(name);
+  return do_make_task_chain(std::move(name));
+}
+
+/**
+ * Creates a new threaded AsyncTaskChain of the indicated name and stores it
+ * within the AsyncTaskManager.  If a task chain with this name already exists,
+ * returns it instead.
+ */
+AsyncTaskChain *AsyncTaskManager::
+make_task_chain(std::string name, int num_threads, ThreadPriority thread_priority) {
+  MutexHolder holder(_lock);
+  return do_make_task_chain(std::move(name), num_threads, thread_priority);
 }
 
 /**
@@ -136,9 +147,9 @@ make_task_chain(const string &name) {
  * exists, or NULL otherwise.
  */
 AsyncTaskChain *AsyncTaskManager::
-find_task_chain(const string &name) {
+find_task_chain(std::string name) {
   MutexHolder holder(_lock);
-  return do_find_task_chain(name);
+  return do_find_task_chain(std::move(name));
 }
 
 /**
@@ -148,10 +159,10 @@ find_task_chain(const string &name) {
  * Returns true if successful, or false if the chain did not exist.
  */
 bool AsyncTaskManager::
-remove_task_chain(const string &name) {
+remove_task_chain(std::string name) {
   MutexHolder holder(_lock);
 
-  PT(AsyncTaskChain) chain = new AsyncTaskChain(this, name);
+  PT(AsyncTaskChain) chain = new AsyncTaskChain(this, std::move(name));
   TaskChains::iterator tci = _task_chains.find(chain);
   if (tci == _task_chains.end()) {
     // No chain.
@@ -163,7 +174,7 @@ remove_task_chain(const string &name) {
   while (chain->_num_tasks != 0) {
     // Still has tasks.
     task_cat.info()
-      << "Waiting for tasks on chain " << name << " to finish.\n";
+      << "Waiting for tasks on chain " << chain->get_name() << " to finish.\n";
     chain->do_wait_for_tasks();
   }
 
@@ -181,43 +192,27 @@ void AsyncTaskManager::
 add(AsyncTask *task) {
   nassertv(task->is_runnable());
 
-  {
-    MutexHolder holder(_lock);
+  MutexHolder holder(_lock);
 
-    if (task_cat.is_debug()) {
-      task_cat.debug()
-        << "Adding " << *task << "\n";
-    }
-
-    if (task->_state == AsyncTask::S_servicing_removed) {
-      if (task->_manager == this) {
-        // Re-adding a self-removed task; this just means clearing the removed
-        // flag.
-        task->_state = AsyncTask::S_servicing;
-        return;
+  if (task->_state == AsyncTask::S_servicing_removed) {
+    if (task->_manager == this) {
+      // Re-adding a self-removed task; this just means clearing the removed
+      // flag.
+      if (task_cat.is_debug()) {
+        task_cat.debug()
+          << "Adding " << *task << "\n";
       }
+      task->_state = AsyncTask::S_servicing;
+      return;
     }
-
-    nassertv(task->_manager == nullptr &&
-             task->_state == AsyncTask::S_inactive);
-    nassertv(!do_has_task(task));
-
-    _lock.unlock();
-    task->upon_birth(this);
-    _lock.lock();
-    nassertv(task->_manager == nullptr &&
-             task->_state == AsyncTask::S_inactive);
-    nassertv(!do_has_task(task));
-
-    AsyncTaskChain *chain = do_find_task_chain(task->_chain_name);
-    if (chain == nullptr) {
-      task_cat.warning()
-        << "Creating implicit AsyncTaskChain " << task->_chain_name
-        << " for " << get_type() << " " << get_name() << "\n";
-      chain = do_make_task_chain(task->_chain_name);
-    }
-    chain->do_add(task);
   }
+
+  nassertv(task->_manager == nullptr &&
+           task->_state == AsyncTask::S_inactive);
+  nassertv(!do_has_task(task));
+
+  [[maybe_unused]] bool added = do_add(task);
+  nassertv(added);
 }
 
 /**
@@ -250,12 +245,12 @@ has_task(AsyncTask *task) const {
  * arbitrarily.
  */
 AsyncTask *AsyncTaskManager::
-find_task(const string &name) const {
-  AsyncTask sample_task(name);
+find_task(std::string name) const {
+  AsyncTask sample_task(std::move(name));
   sample_task.local_object();
 
   TasksByName::const_iterator tbni = _tasks_by_name.lower_bound(&sample_task);
-  if (tbni != _tasks_by_name.end() && (*tbni)->get_name() == name) {
+  if (tbni != _tasks_by_name.end() && (*tbni)->get_name() == sample_task.get_name()) {
     return (*tbni);
   }
 
@@ -266,13 +261,13 @@ find_task(const string &name) const {
  * Returns the list of tasks found with the indicated name.
  */
 AsyncTaskCollection AsyncTaskManager::
-find_tasks(const string &name) const {
-  AsyncTask sample_task(name);
+find_tasks(std::string name) const {
+  AsyncTask sample_task(std::move(name));
   sample_task.local_object();
 
   TasksByName::const_iterator tbni = _tasks_by_name.lower_bound(&sample_task);
   AsyncTaskCollection result;
-  while (tbni != _tasks_by_name.end() && (*tbni)->get_name() == name) {
+  while (tbni != _tasks_by_name.end() && (*tbni)->get_name() == sample_task.get_name()) {
     result.add_task(*tbni);
     ++tbni;
   }
@@ -328,7 +323,12 @@ remove(const AsyncTaskCollection &tasks) {
     if (task->_manager != this) {
       // Not a member of this manager, or already removed.
       nassertr(!do_has_task(task), num_removed);
-    } else {
+    }
+    else if (task->_chain == nullptr) {
+      // The task is not on a chain, see AsyncTask::remove().
+      continue;
+    }
+    else {
       nassertr(task->_chain->_manager == this, num_removed);
       if (task_cat.is_debug()) {
         task_cat.debug()
@@ -405,21 +405,19 @@ start_threads() {
 }
 
 /**
- * Returns the set of tasks that are active or sleeping on the task manager,
- * at the time of the call.
+ * Returns the set of all tasks on the task manager, at the time of the call:
+ * those that are active, those that are sleeping, and those that are waiting
+ * on a future.
  */
 AsyncTaskCollection AsyncTaskManager::
 get_tasks() const {
   MutexHolder holder(_lock);
 
   AsyncTaskCollection result;
-  TaskChains::const_iterator tci;
-  for (tci = _task_chains.begin();
-       tci != _task_chains.end();
-       ++tci) {
-    AsyncTaskChain *chain = (*tci);
+  for (AsyncTaskChain *chain : _task_chains) {
     result.add_tasks_from(chain->do_get_active_tasks());
     result.add_tasks_from(chain->do_get_sleeping_tasks());
+    result.add_tasks_from(chain->do_get_awaiting_tasks());
   }
 
   return result;
@@ -562,8 +560,8 @@ write(std::ostream &out, int indent_level) const {
  * Assumes the lock is held.
  */
 AsyncTaskChain *AsyncTaskManager::
-do_make_task_chain(const string &name) {
-  PT(AsyncTaskChain) chain = new AsyncTaskChain(this, name);
+do_make_task_chain(std::string name, int num_threads, ThreadPriority thread_priority) {
+  PT(AsyncTaskChain) chain = new AsyncTaskChain(this, std::move(name), num_threads, thread_priority);
 
   TaskChains::const_iterator tci = _task_chains.insert(chain).first;
   return (*tci);
@@ -576,8 +574,8 @@ do_make_task_chain(const string &name) {
  * Assumes the lock is held.
  */
 AsyncTaskChain *AsyncTaskManager::
-do_find_task_chain(const string &name) {
-  PT(AsyncTaskChain) chain = new AsyncTaskChain(this, name);
+do_find_task_chain(std::string name) {
+  PT(AsyncTaskChain) chain = new AsyncTaskChain(this, std::move(name));
 
   TaskChains::const_iterator tci = _task_chains.find(chain);
   if (tci != _task_chains.end()) {
@@ -634,6 +632,48 @@ do_has_task(AsyncTask *task) const {
 }
 
 /**
+ * Calls upon_birth() on the indicated task and adds it to its task chain,
+ * creating that if necessary.  The task must be inactive and must not be on
+ * any manager.
+ *
+ * Assumes the lock is held.  Returns false if the task could not be added.
+ */
+bool AsyncTaskManager::
+do_add(AsyncTask *task) {
+  nassertr(task->is_runnable(), false);
+  nassertr(task->_state == AsyncTask::S_inactive &&
+           task->_manager == nullptr &&
+           task->_chain == nullptr, false);
+
+  if (task_cat.is_debug()) {
+    task_cat.debug()
+      << "Adding " << *task << "\n";
+  }
+
+  // Setting the manager without a chain marks the task as spoken for, the
+  // same as when it is on its way out in AsyncTaskChain::cleanup_task().
+  task->_manager = this;
+
+  _lock.unlock();
+  task->upon_birth(this);
+  _lock.lock();
+
+  nassertr(task->_state == AsyncTask::S_inactive &&
+           task->_manager == this &&
+           task->_chain == nullptr, false);
+
+  AsyncTaskChain *chain = do_find_task_chain(task->_chain_name);
+  if (chain == nullptr) {
+    task_cat.warning()
+      << "Creating implicit AsyncTaskChain " << task->_chain_name
+      << " for " << get_type() << " " << get_name() << "\n";
+    chain = do_make_task_chain(task->_chain_name);
+  }
+  chain->do_add(task);
+  return true;
+}
+
+/**
  *
  */
 void AsyncTaskManager::
@@ -649,7 +689,19 @@ void AsyncTaskManager::
 make_global_ptr() {
   nassertv(_global_ptr == nullptr);
 
-  init_memory_hook();
   _global_ptr = new AsyncTaskManager("TaskManager");
   _global_ptr->ref();
 }
+
+#ifdef __EMSCRIPTEN__
+
+extern "C" void task_manager_poll();
+
+void task_manager_poll() {
+  AsyncTaskManager *mgr = AsyncTaskManager::get_global_ptr();
+  nassertv_always(mgr != NULL);
+
+  mgr->poll();
+}
+
+#endif

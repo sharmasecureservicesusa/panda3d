@@ -83,8 +83,8 @@ GeomVertexArrayData(const GeomVertexArrayFormat *array_format,
                     GeomVertexArrayData::UsageHint usage_hint) :
   SimpleLruPage(0),
   _array_format(array_format),
-  _cycler(CData(usage_hint)),
-  _contexts(nullptr)
+  _contexts(nullptr),
+  _cycler(CData(usage_hint))
 {
   set_lru_size(0);
   nassertv(_array_format->is_registered());
@@ -98,36 +98,12 @@ GeomVertexArrayData(const GeomVertexArrayData &copy) :
   CopyOnWriteObject(copy),
   SimpleLruPage(copy),
   _array_format(copy._array_format),
-  _cycler(copy._cycler),
-  _contexts(nullptr)
+  _contexts(nullptr),
+  _cycler(copy._cycler)
 {
   copy.mark_used_lru();
 
   set_lru_size(get_data_size_bytes());
-  nassertv(_array_format->is_registered());
-}
-
-/**
- * The copy assignment operator is not pipeline-safe.  This will completely
- * obliterate all stages of the pipeline, so don't do it for a
- * GeomVertexArrayData that is actively being used for rendering.
- */
-void GeomVertexArrayData::
-operator = (const GeomVertexArrayData &copy) {
-  CopyOnWriteObject::operator = (copy);
-  SimpleLruPage::operator = (copy);
-
-  copy.mark_used_lru();
-
-  _array_format = copy._array_format;
-  _cycler = copy._cycler;
-
-  OPEN_ITERATE_ALL_STAGES(_cycler) {
-    CDStageWriter cdata(_cycler, pipeline_stage);
-    cdata->_modified = Geom::get_next_modified();
-  }
-  CLOSE_ITERATE_ALL_STAGES(_cycler);
-
   nassertv(_array_format->is_registered());
 }
 
@@ -239,18 +215,23 @@ is_prepared(PreparedGraphicsObjects *prepared_objects) const {
 VertexBufferContext *GeomVertexArrayData::
 prepare_now(PreparedGraphicsObjects *prepared_objects,
             GraphicsStateGuardianBase *gsg) {
-  if (_contexts == nullptr) {
+  if (_contexts != nullptr) {
+    Contexts::const_iterator ci;
+    ci = _contexts->find(prepared_objects);
+    if (ci != _contexts->end()) {
+      return (*ci).second;
+    }
+  } else {
     _contexts = new Contexts;
-  }
-  Contexts::const_iterator ci;
-  ci = _contexts->find(prepared_objects);
-  if (ci != _contexts->end()) {
-    return (*ci).second;
   }
 
   VertexBufferContext *vbc = prepared_objects->prepare_vertex_buffer_now(this, gsg);
   if (vbc != nullptr) {
     (*_contexts)[prepared_objects] = vbc;
+  }
+  else if (_contexts->empty()) {
+    delete _contexts;
+    _contexts = nullptr;
   }
   return vbc;
 }
@@ -367,25 +348,33 @@ clear_prepared(PreparedGraphicsObjects *prepared_objects) {
 void GeomVertexArrayData::
 reverse_data_endianness(unsigned char *dest, const unsigned char *source,
                         size_t size) {
+  // First copy over all single-byte columns, padding, etc.
+  memcpy(dest, source, size);
+
   int num_columns = _array_format->get_num_columns();
+  int stride = _array_format->get_stride();
+  nassertv_always(stride > 0);
 
   // Walk through each row of the data.
-  for (size_t pi = 0; pi < size; pi += _array_format->get_stride()) {
+  for (size_t pi = 0; pi < size; pi += (size_t)stride) {
     // For each row, visit all of the columns; and for each column, visit all
     // of the components of that column.
     for (int ci = 0; ci < num_columns; ++ci) {
       const GeomVertexColumn *col = _array_format->get_column(ci);
       int component_bytes = col->get_component_bytes();
-      if (component_bytes > 1) {
+      if (component_bytes > 1 && component_bytes <= max_numeric_size) {
         // Get the index of the beginning of the column.
-        size_t ci = pi + col->get_start();
+        size_t offset = pi + col->get_start();
 
         int num_components = col->get_num_components();
         for (int cj = 0; cj < num_components; ++cj) {
           // Reverse the bytes of each component.
-          ReversedNumericData nd(source + ci, component_bytes);
-          nd.store_value(dest + ci, component_bytes);
-          ci += component_bytes;
+          if (offset >= size || size - offset < (size_t)component_bytes) {
+            break;
+          }
+          ReversedNumericData nd(source + offset, component_bytes);
+          nd.store_value(dest + offset, component_bytes);
+          offset += component_bytes;
         }
       }
     }
@@ -457,11 +446,13 @@ finalize(BamReader *manager) {
 
   CDWriter cdata(_cycler, true);
 
-  CPT(GeomVertexArrayFormat) new_array_format =
-    GeomVertexArrayFormat::register_format(_array_format);
+  if (_array_format != nullptr) {
+    CPT(GeomVertexArrayFormat) new_array_format =
+      GeomVertexArrayFormat::register_format(_array_format);
 
-  manager->change_pointer(_array_format, new_array_format);
-  _array_format = new_array_format;
+    manager->change_pointer(_array_format, new_array_format);
+    _array_format = new_array_format;
+  }
 
   PT(BamAuxData) aux_data = (BamAuxData *)manager->get_aux_data(this, "");
   if (aux_data != nullptr) {
@@ -551,6 +542,10 @@ write_datagram(BamWriter *manager, Datagram &dg, void *extra_data) const {
 void GeomVertexArrayData::CData::
 fillin(DatagramIterator &scan, BamReader *manager, void *extra_data) {
   GeomVertexArrayData *array_data = (GeomVertexArrayData *)extra_data;
+
+  if (!manager->expect_remaining_size(scan, (manager->get_file_minor_ver() < 8) ? 3 : 5)) {
+    return;
+  }
   _usage_hint = (UsageHint)scan.get_uint8();
 
   if (manager->get_file_minor_ver() < 8) {
@@ -564,6 +559,11 @@ fillin(DatagramIterator &scan, BamReader *manager, void *extra_data) {
   } else {
     // Now, the array data is just stored directly.
     size_t size = scan.get_uint32();
+
+    if (!manager->expect_remaining_size(scan, size)) {
+      return;
+    }
+
     _buffer.unclean_realloc(size);
     _buffer.set_size(size);
 

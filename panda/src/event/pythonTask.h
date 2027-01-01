@@ -17,6 +17,8 @@
 #include "pandabase.h"
 
 #include "asyncTask.h"
+#include "lightMutex.h"
+#include "lightMutexHolder.h"
 
 #ifdef HAVE_PYTHON
 #include "py_panda.h"
@@ -28,7 +30,7 @@
  */
 class PythonTask final : public AsyncTask {
 PUBLISHED:
-  PythonTask(PyObject *function = Py_None, const std::string &name = std::string());
+  PythonTask(PyObject *function = Py_None, std::string name = "");
   virtual ~PythonTask();
   ALLOC_DELETED_CHAIN(PythonTask);
 
@@ -89,6 +91,14 @@ PUBLISHED:
   // custom variables may be stored.
   PyObject *__dict__;
 
+public:
+  // This holds a reference to the Python wrapper corresponding to this
+  // PythonTask object.  It is necessary for this to remain consistent for
+  // the __traverse__ method to work correctly.
+  mutable PyObject *__self__ = nullptr;
+
+  virtual bool unref() const;
+
 protected:
   virtual bool cancel();
 
@@ -104,9 +114,18 @@ private:
   void call_owner_method(const char *method_name);
   void call_function(PyObject *function);
 
+  PyObject *throw_into_generator(PyObject *exc);
+
+  INLINE PyObject *get_fut_waiter() const;
+  INLINE PyObject *clear_fut_waiter();
+  void set_fut_waiter(PyObject *fut_waiter);
+  static void cancel_fut_waiter(PyObject *fut_waiter);
+
+  INLINE bool take_cancel();
+
 private:
   PyObject *_function;
-  PyObject *_args;
+  pvector<PyObject *> _args;
   PyObject *_upon_death;
   PyObject *_owner;
 
@@ -115,6 +134,11 @@ private:
   PyObject *_exc_traceback;
 
   PyObject *_generator;
+
+  // This lock protects _fut_waiter and _must_cancel from mutual access between
+  // the thread running the task and any thread running cancel().
+  LightMutex _cancel_lock;
+
   PyObject *_fut_waiter;
 
   bool _append_task;

@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <fcntl.h>
+#include <time.h>
 
 #include <locale.h>
 
@@ -34,6 +35,8 @@
 enum Flags {
   F_log_append = 1,
   F_log_filename_strftime = 2,
+  F_keep_docstrings = 4,
+  F_python_verbose = 8,
 };
 
 /* Define an exposed symbol where we store the offset to the module data. */
@@ -56,6 +59,13 @@ volatile struct {
   // end up putting it in the .bss section for zero-initialized data.
 } blobinfo = {(uint64_t)-1};
 
+
+#ifdef _WIN32
+// These placeholders can have their names changed by deploy-stub.
+__declspec(dllexport) DWORD SymbolPlaceholder___________________ = 0x00000001;
+__declspec(dllexport) DWORD SymbolPlaceholder__ = 0x00000001;
+#endif
+
 #ifdef MS_WINDOWS
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
@@ -72,6 +82,16 @@ static struct _inittab extensions[] = {
 
 #ifdef _WIN32
 static wchar_t *log_pathw = NULL;
+#endif
+
+#if PY_VERSION_HEX >= 0x030b0000
+typedef struct {
+  const char *name;
+  const unsigned char *code;
+  int size;
+} ModuleDef;
+#else
+typedef struct _frozen ModuleDef;
 #endif
 
 /**
@@ -303,7 +323,9 @@ static int setup_logging(const char *path, int append) {
   dup2(fd, 1);
   dup2(fd, 2);
 
-  close(fd);
+  if (close(fd) < 0) {
+    perror("setup_logging: close");
+  }
   return 1;
 #endif
 }
@@ -356,6 +378,93 @@ static int enable_line_buffering(PyObject *file) {
   return 1;
 }
 
+#if PY_VERSION_HEX >= 0x03100000 /* 3.16 */
+/**
+ * Prepends the directory containing argv[0] to sys.path, as PySys_SetArgv()
+ * used to do.  This is a port of _PyPathConfig_ComputeSysPath0(), minus the
+ * handling of -c and -m, which don't apply to a frozen executable.
+ */
+#ifdef WIN_UNICODE
+static void insert_sys_path0(const wchar_t *path0) {
+  wchar_t fullpath[MAX_PATH];
+  wchar_t *ptemp;
+  const wchar_t *p, *q;
+  Py_ssize_t n = 0;
+  PyObject *sys_path, *path0_obj;
+
+  /* If the buffer is too small, this returns the required size, and the
+   * contents of fullpath are undefined. */
+  DWORD len = GetFullPathNameW(path0, MAX_PATH, fullpath, &ptemp);
+  if (len > 0 && len < MAX_PATH) {
+    path0 = fullpath;
+  }
+  p = wcsrchr(path0, L'\\');
+  /* Test for alternate separator */
+  q = wcsrchr(p ? p : path0, L'/');
+  if (q != NULL) {
+    p = q;
+  }
+  if (p != NULL) {
+    n = p + 1 - path0;
+    if (n > 1 && p[-1] != L':') {
+      n--; /* Drop trailing separator */
+    }
+  }
+
+  path0_obj = PyUnicode_FromWideChar(path0, n);
+#else
+static void insert_sys_path0(const char *path0) {
+  char fullpath[PATH_MAX];
+  char link[PATH_MAX + 1];
+  char path0copy[2 * PATH_MAX + 1];
+  const char *p;
+  Py_ssize_t n = 0;
+  ssize_t nr;
+  PyObject *sys_path, *path0_obj;
+
+  nr = readlink(path0, link, PATH_MAX);
+  if (nr > 0) {
+    /* It's a symlink */
+    link[nr] = '\0';
+    if (link[0] == '/') {
+      path0 = link; /* Link to absolute path */
+    }
+    else if (strchr(link, '/') != NULL) {
+      /* Must join(dirname(path0), link) */
+      const char *q = strrchr(path0, '/');
+      if (q == NULL) {
+        path0 = link; /* path0 without path */
+      }
+      else {
+        snprintf(path0copy, sizeof(path0copy), "%.*s%s",
+                 (int)(q + 1 - path0), path0, link);
+        path0 = path0copy;
+      }
+    }
+  }
+
+  if (realpath(path0, fullpath)) {
+    path0 = fullpath;
+  }
+  p = strrchr(path0, '/');
+  if (p != NULL) {
+    n = p + 1 - path0;
+    if (n > 1) {
+      n--; /* Drop trailing separator */
+    }
+  }
+
+  path0_obj = PyUnicode_DecodeFSDefaultAndSize(path0, n);
+#endif
+  sys_path = PySys_GetObject("path");
+  if (path0_obj == NULL || sys_path == NULL ||
+      PyList_Insert(sys_path, 0, path0_obj) < 0) {
+    PyErr_Clear();
+  }
+  Py_XDECREF(path0_obj);
+}
+#endif
+
 /* Main program */
 
 #ifdef WIN_UNICODE
@@ -371,7 +480,12 @@ int Py_FrozenMain(int argc, char **argv)
     int inspect = 0;
 #endif
 
-#ifndef WIN_UNICODE
+#if PY_VERSION_HEX >= 0x03100000
+    PyStatus status;
+    PyPreConfig preconfig;
+    PyConfig config;
+    int verbose = 0;
+#elif !defined(WIN_UNICODE)
     int i;
     char *oldloc;
     wchar_t **argv_copy = NULL;
@@ -384,9 +498,59 @@ int Py_FrozenMain(int argc, char **argv)
     }
 #endif
 
+#if defined(MS_WINDOWS) && PY_VERSION_HEX >= 0x03040000 && PY_VERSION_HEX < 0x03060000
+    if (!supports_code_page(GetConsoleOutputCP()) ||
+        !supports_code_page(GetConsoleCP())) {
+      /* Revert to the active codepage, and tell Python to use the 'mbcs'
+       * encoding (which always uses the active codepage).  In 99% of cases,
+       * this will be the same thing anyway. */
+      UINT acp = GetACP();
+      SetConsoleCP(acp);
+      SetConsoleOutputCP(acp);
+      Py_SetStandardStreamEncoding("mbcs", NULL);
+    }
+#endif
+
+#if PY_VERSION_HEX >= 0x03100000
+    /* Start from the Python configuration, then make it match what
+     * Py_Initialize() does (the "compat" configuration). */
+    PyPreConfig_InitPythonConfig(&preconfig);
+    preconfig.parse_argv = 0;
+    preconfig.coerce_c_locale = 0;
+    preconfig.coerce_c_locale_warn = 0;
+    /* UTF-8 mode is not affected by PYTHONUTF8 in the compat config. */
+    preconfig.utf8_mode = 1;
+
+    PyConfig_InitPythonConfig(&config);
+    config.parse_argv = 0;
+    config.configure_c_stdio = 0;
+
+    config.pathconfig_warnings = 0; /* Suppress errors from getpath.c */
+    config.site_import = 1;
+    config.user_site_directory = 0;
+
+    if (blobinfo.flags & F_keep_docstrings) {
+      config.optimization_level = 1;
+    } else {
+      config.optimization_level = 2;
+    }
+#else
     Py_FrozenFlag = 1; /* Suppress errors from getpath.c */
     Py_NoSiteFlag = 0;
     Py_NoUserSiteDirectory = 1;
+
+#if PY_VERSION_HEX >= 0x03020000
+    if (blobinfo.flags & F_keep_docstrings) {
+      Py_OptimizeFlag = 1;
+    } else {
+      Py_OptimizeFlag = 2;
+    }
+#endif
+#endif
+
+    if (blobinfo.flags & F_python_verbose) {
+      Py_VerboseFlag = 1;
+    }
 
 #ifndef NDEBUG
     if ((p = Py_GETENV("PYTHONINSPECT")) && *p != '\0')
@@ -401,7 +565,46 @@ int Py_FrozenMain(int argc, char **argv)
         setbuf(stderr, (char *)NULL);
     }
 
-#ifndef WIN_UNICODE
+#if PY_VERSION_HEX >= 0x03100000
+    status = Py_PreInitialize(&preconfig);
+    if (PyStatus_Exception(status)) {
+        PyConfig_Clear(&config);
+        Py_ExitStatusException(status);
+    }
+
+#ifdef WIN_UNICODE
+    status = PyConfig_SetArgv(&config, argc, argv);
+#else
+    status = PyConfig_SetBytesArgv(&config, argc, argv);
+#endif
+    if (PyStatus_Exception(status)) {
+        PyConfig_Clear(&config);
+        Py_ExitStatusException(status);
+    }
+
+    if (argc >= 1) {
+#ifdef WIN_UNICODE
+        status = PyConfig_SetString(&config, &config.program_name, argv[0]);
+#else
+        status = PyConfig_SetBytesString(&config, &config.program_name, argv[0]);
+#endif
+        if (PyStatus_Exception(status)) {
+            PyConfig_Clear(&config);
+            Py_ExitStatusException(status);
+        }
+    }
+
+#ifdef MS_WINDOWS
+    PyImport_ExtendInittab(extensions);
+#endif /* MS_WINDOWS */
+
+    status = Py_InitializeFromConfig(&config);
+    PyConfig_Clear(&config);
+    if (PyStatus_Exception(status)) {
+        Py_ExitStatusException(status);
+    }
+#else
+#if !defined(WIN_UNICODE)
     oldloc = setlocale(LC_ALL, NULL);
     setlocale(LC_ALL, "");
     for (i = 0; i < argc; i++) {
@@ -430,6 +633,7 @@ int Py_FrozenMain(int argc, char **argv)
     }
 
     Py_Initialize();
+#endif
 #ifdef MS_WINDOWS
     PyWinFreeze_ExeInit();
 #endif
@@ -451,14 +655,28 @@ int Py_FrozenMain(int argc, char **argv)
     }
 #endif
 
+#if PY_VERSION_HEX >= 0x03100000
+    if (PyConfig_GetInt("verbose", &verbose) < 0) {
+        PyErr_Clear();
+    }
+    if (verbose)
+#else
     if (Py_VerboseFlag)
+#endif
         fprintf(stderr, "Python %s\n%s\n",
             Py_GetVersion(), Py_GetCopyright());
 
-#ifndef WIN_UNICODE
-    PySys_SetArgv(argc, argv_copy);
+#if PY_VERSION_HEX >= 0x03100000
+    /* sys.argv was already set by Py_InitializeFromConfig(), but unlike
+     * PySys_SetArgv(), it doesn't add the script directory to sys.path.
+     * With no argv[0], this inserts '', like PySys_SetArgv() did. */
+#ifdef WIN_UNICODE
+    insert_sys_path0(argc >= 1 ? argv[0] : L"");
 #else
-    PySys_SetArgv(argc, argv);
+    insert_sys_path0(argc >= 1 ? argv[0] : "");
+#endif
+#elif !defined(WIN_UNICODE)
+    PySys_SetArgv(argc, argv_copy);
 #endif
 
 #ifdef MACOS_APP_BUNDLE
@@ -512,7 +730,7 @@ int Py_FrozenMain(int argc, char **argv)
 #endif
     Py_Finalize();
 
-#ifndef WIN_UNICODE
+#if PY_VERSION_HEX < 0x03100000 && !defined(WIN_UNICODE)
 error:
     if (argv_copy2) {
         for (i = 0; i < argc; i++) {
@@ -611,7 +829,7 @@ int wmain(int argc, wchar_t *argv[]) {
 int main(int argc, char *argv[]) {
 #endif
   int retval;
-  struct _frozen *moddef;
+  ModuleDef *moddef;
   const char *log_filename;
   void *blob = NULL;
   log_filename = NULL;
@@ -661,6 +879,9 @@ int main(int argc, char *argv[]) {
 
     // Offset the pointers in the module table using the base mmap address.
     moddef = blobinfo.pointers[0];
+#if PY_VERSION_HEX < 0x030b0000
+    PyImport_FrozenModules = moddef;
+#endif
     while (moddef->name) {
       moddef->name = (char *)((uintptr_t)moddef->name + (uintptr_t)blob);
       if (moddef->code != 0) {
@@ -669,6 +890,26 @@ int main(int argc, char *argv[]) {
       //printf("MOD: %s %p %d\n", moddef->name, (void*)moddef->code, moddef->size);
       moddef++;
     }
+
+    // In Python 3.11, we need to convert this to the new structure format.
+#if PY_VERSION_HEX >= 0x030b0000
+    ModuleDef *moddef_end = moddef;
+    ptrdiff_t num_modules = moddef - (ModuleDef *)blobinfo.pointers[0];
+    struct _frozen *new_moddef = (struct _frozen *)calloc(num_modules + 1, sizeof(struct _frozen));
+    PyImport_FrozenModules = new_moddef;
+    for (moddef = blobinfo.pointers[0]; moddef < moddef_end; ++moddef) {
+      new_moddef->name = moddef->name;
+      new_moddef->code = moddef->code;
+      new_moddef->size = moddef->size < 0 ? -(moddef->size) : moddef->size;
+      new_moddef->is_package = moddef->size < 0;
+#if PY_VERSION_HEX < 0x030d0000 // 3.13
+      new_moddef->get_code = NULL;
+#endif
+      new_moddef++;
+    }
+#endif
+  } else {
+    PyImport_FrozenModules = blobinfo.pointers[0];
   }
 
   if (log_filename != NULL) {
@@ -691,11 +932,15 @@ int main(int argc, char *argv[]) {
 #endif
 
   // Run frozen application
-  PyImport_FrozenModules = blobinfo.pointers[0];
   retval = Py_FrozenMain(argc, argv);
 
   fflush(stdout);
   fflush(stderr);
+
+#if PY_VERSION_HEX >= 0x030b0000
+  free((void *)PyImport_FrozenModules);
+  PyImport_FrozenModules = NULL;
+#endif
 
   unmap_blob(blob);
   return retval;

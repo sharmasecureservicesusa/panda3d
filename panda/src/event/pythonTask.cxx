@@ -21,6 +21,9 @@
 #include "pythonThread.h"
 #include "asyncTaskManager.h"
 #include "asyncFuture_ext.h"
+#include "pmutex.h"
+#include "mutexHolder.h"
+#include "pvector.h"
 
 TypeHandle PythonTask::_type_handle;
 
@@ -30,42 +33,102 @@ extern struct Dtool_PyTypedObject Dtool_AsyncFuture;
 extern struct Dtool_PyTypedObject Dtool_PythonTask;
 #endif
 
+#if defined(HAVE_THREADS) && !defined(SIMPLE_THREADS)
+// PythonTask references released on a thread that did not hold the GIL.
+// PythonTask::unref() cannot simply take the GIL: it may run on a task chain
+// thread that holds the AsyncTaskManager lock, while the GIL's owner is
+// waiting on that same lock.  Instead, the references are stored here and
+// released by the next PythonTask that runs holding the GIL, or by the main
+// thread when it next gets around to it, whichever is first.
+static Mutex deferred_unref_lock("PythonTask::deferred_unref");
+static pvector<const PythonTask *> deferred_unrefs;
+static bool deferred_unref_scheduled = false;
+
+/**
+ * Releases any references stored by defer_unref().  Assumes the GIL is held.
+ */
+static void
+do_deferred_unrefs() {
+  pvector<const PythonTask *> tasks;
+  {
+    MutexHolder holder(deferred_unref_lock);
+    tasks.swap(deferred_unrefs);
+  }
+  for (const PythonTask *task : tasks) {
+    unref_delete(task);
+  }
+}
+
+/**
+ * Called by Python in the main thread, with the GIL held, some time after
+ * defer_unref() was called.
+ */
+static int
+deferred_unref_callback(void *) {
+  {
+    MutexHolder holder(deferred_unref_lock);
+    deferred_unref_scheduled = false;
+  }
+  do_deferred_unrefs();
+  return 0;
+}
+
+/**
+ * Schedules the indicated reference to be released by a thread that is
+ * holding the GIL.  May be called without the GIL.
+ */
+static void
+defer_unref(const PythonTask *task) {
+  bool schedule;
+  {
+    MutexHolder holder(deferred_unref_lock);
+    deferred_unrefs.push_back(task);
+    schedule = !deferred_unref_scheduled;
+    deferred_unref_scheduled = true;
+  }
+
+  // Python only has a small queue for these, so schedule a single call for
+  // the whole list.  If it is full, we simply try again next time.
+  if (schedule && Py_AddPendingCall(&deferred_unref_callback, nullptr) != 0) {
+    MutexHolder holder(deferred_unref_lock);
+    deferred_unref_scheduled = false;
+  }
+}
+#endif  // HAVE_THREADS && !SIMPLE_THREADS
+
 /**
  *
  */
 PythonTask::
-PythonTask(PyObject *func_or_coro, const std::string &name) :
-  AsyncTask(name),
+PythonTask(PyObject *func_or_coro, std::string name) :
+  AsyncTask(std::move(name)),
   _function(nullptr),
-  _args(nullptr),
   _upon_death(nullptr),
   _owner(nullptr),
-  _registered_to_owner(false),
   _exception(nullptr),
   _exc_value(nullptr),
   _exc_traceback(nullptr),
   _generator(nullptr),
   _fut_waiter(nullptr),
+  _append_task(true),
   _ignore_return(false),
+  _registered_to_owner(false),
   _retrieved_exception(false) {
 
   nassertv(func_or_coro != nullptr);
   if (func_or_coro == Py_None || PyCallable_Check(func_or_coro)) {
-    _function = func_or_coro;
-    Py_INCREF(_function);
-  } else if (PyCoro_CheckExact(func_or_coro)) {
-    // We also allow passing in a coroutine, because why not.
-    _generator = func_or_coro;
-    Py_INCREF(_generator);
-  } else if (PyGen_CheckExact(func_or_coro)) {
-    // Something emulating a coroutine.
-    _generator = func_or_coro;
-    Py_INCREF(_generator);
-  } else {
+    _function = Py_NewRef(func_or_coro);
+  }
+  else if (PyCoro_CheckExact(func_or_coro) ||
+           PyGen_CheckExact(func_or_coro) ||
+           PyType_IsSubtype(Py_TYPE(func_or_coro), &PyCoro_Type)) {
+    // We also allow passing in a coroutine or something emulating it.
+    _generator = Py_NewRef(func_or_coro);
+  }
+  else {
     nassert_raise("Invalid function passed to PythonTask");
   }
 
-  set_args(Py_None, true);
   set_upon_death(Py_None);
   set_owner(Py_None);
 
@@ -80,7 +143,7 @@ PythonTask(PyObject *func_or_coro, const std::string &name) :
 }
 
 /**
- *
+ * Assumes the GIL is held, which unref() makes sure of.
  */
 PythonTask::
 ~PythonTask() {
@@ -97,9 +160,19 @@ PythonTask::
     _exc_traceback = nullptr;
   }
 
+  PyObject *self = __self__;
+  if (self != nullptr) {
+    PyObject_GC_UnTrack(self);
+    __self__ = nullptr;
+    Py_DECREF(self);
+  }
+
+  // All of these may have already been cleared by __clear__.
   Py_XDECREF(_function);
-  Py_DECREF(_args);
-  Py_DECREF(__dict__);
+  for (PyObject *arg : _args) {
+    Py_DECREF(arg);
+  }
+  Py_XDECREF(__dict__);
   Py_XDECREF(_exception);
   Py_XDECREF(_exc_value);
   Py_XDECREF(_exc_traceback);
@@ -114,10 +187,8 @@ PythonTask::
  */
 void PythonTask::
 set_function(PyObject *function) {
-  Py_XDECREF(_function);
+  Py_XSETREF(_function, Py_NewRef(function));
 
-  _function = function;
-  Py_INCREF(_function);
   if (_function != Py_None && !PyCallable_Check(_function)) {
     nassert_raise("Invalid function passed to PythonTask");
   }
@@ -130,21 +201,23 @@ set_function(PyObject *function) {
  */
 void PythonTask::
 set_args(PyObject *args, bool append_task) {
-  Py_XDECREF(_args);
-  _args = nullptr;
+  pvector<PyObject *> old_args = std::exchange(_args, {});
 
-  if (args == Py_None) {
-    // None means no arguments; create an empty tuple.
-    _args = PyTuple_New(0);
-  } else {
-    if (PySequence_Check(args)) {
-      _args = PySequence_Tuple(args);
+  if (PySequence_Check(args)) {
+    Py_ssize_t len = PySequence_Size(args);
+    _args.resize(len);
+
+    for (Py_ssize_t i = 0; i < len; ++i) {
+      _args[i] = PySequence_GetItem(args, i);
     }
   }
-
-  if (_args == nullptr) {
+  else if (args != Py_None) {
     nassert_raise("Invalid args passed to PythonTask");
-    _args = PyTuple_New(0);
+    return;
+  }
+
+  for (PyObject *old_arg : old_args) {
+    Py_DECREF(old_arg);
   }
 
   _append_task = append_task;
@@ -155,29 +228,29 @@ set_args(PyObject *args, bool append_task) {
  */
 PyObject *PythonTask::
 get_args() {
-  if (_append_task) {
-    // If we want to append the task, we have to create a new tuple with space
-    // for one more at the end.  We have to do this dynamically each time, to
-    // avoid storing the task itself in its own arguments list, and thereby
-    // creating a cyclical reference.
+  // If we want to append the task, we have to create a new tuple with space
+  // for one more at the end.  We have to do this dynamically each time, to
+  // avoid storing the task itself in its own arguments list, and thereby
+  // creating a cyclical reference.
 
-    int num_args = PyTuple_GET_SIZE(_args);
-    PyObject *with_task = PyTuple_New(num_args + 1);
-    for (int i = 0; i < num_args; ++i) {
-      PyObject *item = PyTuple_GET_ITEM(_args, i);
-      Py_INCREF(item);
-      PyTuple_SET_ITEM(with_task, i, item);
+  size_t num_args = _args.size();
+  PyObject *result = PyTuple_New(num_args + _append_task);
+  for (size_t i = 0; i < num_args; ++i) {
+    PyTuple_SET_ITEM(result, i, Py_NewRef(_args[i]));
+  }
+
+  if (_append_task) {
+    // Check whether we have a Python wrapper.  This is not the case if the
+    // object has been created by C++ and never been exposed to Python code.
+    if (__self__ == nullptr) {
+      // A __self__ instance does not exist, let's create one now.
+      this->ref();
+      __self__ = DTool_CreatePyInstance(this, Dtool_PythonTask, true, false);
     }
 
-    this->ref();
-    PyObject *self = DTool_CreatePyInstance(this, Dtool_PythonTask, true, false);
-    PyTuple_SET_ITEM(with_task, num_args, self);
-    return with_task;
-
-  } else {
-    Py_INCREF(_args);
-    return _args;
+    PyTuple_SET_ITEM(result, num_args, Py_NewRef(__self__));
   }
+  return result;
 }
 
 /**
@@ -186,10 +259,8 @@ get_args() {
  */
 void PythonTask::
 set_upon_death(PyObject *upon_death) {
-  Py_XDECREF(_upon_death);
+  Py_XSETREF(_upon_death, Py_NewRef(upon_death));
 
-  _upon_death = upon_death;
-  Py_INCREF(_upon_death);
   if (_upon_death != Py_None && !PyCallable_Check(_upon_death)) {
     nassert_raise("Invalid upon_death function passed to PythonTask");
   }
@@ -208,10 +279,22 @@ set_owner(PyObject *owner) {
 #ifndef NDEBUG
   if (owner != Py_None) {
     PyObject *add = PyObject_GetAttrString(owner, "_addTask");
+    PyErr_Clear();
     PyObject *clear = PyObject_GetAttrString(owner, "_clearTask");
+    PyErr_Clear();
 
-    if (add == nullptr || !PyCallable_Check(add) ||
-        clear == nullptr || !PyCallable_Check(clear)) {
+    bool valid_add = false;
+    if (add != nullptr) {
+      valid_add = PyCallable_Check(add);
+      Py_DECREF(add);
+    }
+    bool valid_clear = false;
+    if (clear != nullptr) {
+      valid_clear = PyCallable_Check(clear);
+      Py_DECREF(clear);
+    }
+
+    if (!valid_add || !valid_clear) {
       Dtool_Raise_TypeError("owner object should have _addTask and _clearTask methods");
       return;
     }
@@ -222,9 +305,7 @@ set_owner(PyObject *owner) {
     unregister_from_owner();
   }
 
-  Py_XDECREF(_owner);
-  _owner = owner;
-  Py_INCREF(_owner);
+  Py_XSETREF(_owner, Py_NewRef(owner));
 
   if (_owner != Py_None && _state != S_inactive) {
     register_to_owner();
@@ -242,14 +323,11 @@ get_result() const {
 
   if (_exception == nullptr) {
     // The result of the call is stored in _exc_value.
-    Py_XINCREF(_exc_value);
-    return _exc_value;
-  } else {
+    return Py_XNewRef(_exc_value);
+  }
+  else {
     _retrieved_exception = true;
-    Py_INCREF(_exception);
-    Py_XINCREF(_exc_value);
-    Py_XINCREF(_exc_traceback);
-    PyErr_Restore(_exception, _exc_value, _exc_traceback);
+    PyErr_Restore(Py_NewRef(_exception), Py_XNewRef(_exc_value), Py_XNewRef(_exc_traceback));
     return nullptr;
   }
 }
@@ -261,13 +339,15 @@ get_result() const {
 /*PyObject *PythonTask::
 exception() const {
   if (_exception == nullptr) {
-    Py_INCREF(Py_None);
-    return Py_None;
-  } else if (_exc_value == nullptr || _exc_value == Py_None) {
+    return Py_NewRef(Py_None);
+  }
+  else if (_exc_value == nullptr || _exc_value == Py_None) {
     return PyObject_CallNoArgs(_exception);
-  } else if (PyTuple_Check(_exc_value)) {
+  }
+  else if (PyTuple_Check(_exc_value)) {
     return PyObject_Call(_exception, _exc_value, nullptr);
-  } else {
+  }
+  else {
     return PyObject_CallOneArg(_exception, _exc_value);
   }
 }*/
@@ -283,14 +363,13 @@ __setattr__(PyObject *self, PyObject *attr, PyObject *v) {
   if (!PyUnicode_Check(attr)) {
     PyErr_Format(PyExc_TypeError,
                  "attribute name must be string, not '%.200s'",
-                 attr->ob_type->tp_name);
+                 Py_TYPE(attr)->tp_name);
     return -1;
   }
 
   PyObject *descr = _PyType_Lookup(Py_TYPE(self), attr);
   if (descr != nullptr) {
-    Py_INCREF(descr);
-    descrsetfunc f = descr->ob_type->tp_descr_set;
+    descrsetfunc f = Py_TYPE(descr)->tp_descr_set;
     if (f != nullptr) {
       return f(descr, self, v);
     }
@@ -347,11 +426,8 @@ PyObject *PythonTask::
 __getattribute__(PyObject *self, PyObject *attr) const {
   // We consult the instance dict first, since the user may have overridden a
   // method or something.
-  PyObject *item = PyDict_GetItem(__dict__, attr);
-
-  if (item != nullptr) {
-    // PyDict_GetItem returns a borrowed reference.
-    Py_INCREF(item);
+  PyObject *item;
+  if (PyDict_GetItemRef(__dict__, attr, &item) != 0) {
     return item;
   }
 
@@ -363,14 +439,15 @@ __getattribute__(PyObject *self, PyObject *attr) const {
  */
 int PythonTask::
 __traverse__(visitproc visit, void *arg) {
-/*
+  Py_VISIT(__self__);
   Py_VISIT(_function);
-  Py_VISIT(_args);
+  for (PyObject *task_arg : _args) {
+    Py_VISIT(task_arg);
+  }
   Py_VISIT(_upon_death);
   Py_VISIT(_owner);
   Py_VISIT(__dict__);
   Py_VISIT(_generator);
-*/
   return 0;
 }
 
@@ -379,95 +456,173 @@ __traverse__(visitproc visit, void *arg) {
  */
 int PythonTask::
 __clear__() {
-/*
   Py_CLEAR(_function);
-  Py_CLEAR(_args);
+  {
+    pvector<PyObject *> old_args = std::exchange(_args, {});
+    for (PyObject *arg : old_args) {
+      Py_DECREF(arg);
+    }
+  }
   Py_CLEAR(_upon_death);
   Py_CLEAR(_owner);
   Py_CLEAR(__dict__);
   Py_CLEAR(_generator);
-*/
+
+  Py_CLEAR(__self__);
   return 0;
 }
 
 /**
- * Cancels this task.  This is equivalent to remove(), except for coroutines,
- * for which it will throw an exception into any currently pending await.
+ * Releases a reference to the task.  This may be called by any thread, with or
+ * without the GIL, and regardless of which locks are being held.
+ *
+ * Without the GIL, the reference is only released right away if at least two
+ * others remain.  Otherwise, it is handed off to a thread that does hold the
+ * GIL.  This means that the reference count only ever drops to 1 or 0, and the
+ * task is only ever destructed, with the GIL held.
+ */
+bool PythonTask::
+unref() const {
+#if defined(HAVE_THREADS) && !defined(SIMPLE_THREADS)
+  if (!PyGILState_Check()) {
+    // In most cases, there are enough other references that we don't need to
+    // look at the Python wrapper or destroy the task, so we don't need the GIL.
+    if (unref_if_above(2)) {
+      return true;
+    }
+
+    // The last reference may be dropped by any thread, in particular by a
+    // task chain thread at the end of AsyncTaskChain::service_one_task(),
+    // which holds the manager lock.  Blocking on the GIL there can deadlock
+    // against a thread that holds the GIL and is waiting on the manager lock.
+    if (Py_IsInitialized()) {
+      defer_unref(this);
+    }
+    // Otherwise, the interpreter has already been finalized; too late to
+    // release Python references.  Leak them.
+    return true;
+  }
+#endif
+
+  if (!AsyncTask::unref()) {
+    // It was cleaned up by the Python garbage collector.
+    return false;
+  }
+
+  // If the last reference to the object is the one being held by Python,
+  // check whether the Python wrapper itself is also at a refcount of 1.
+  if (get_ref_count() == 1) {
+    // Check whether we have a Python wrapper.  This is not the case if the
+    // object has been created by C++ and never been exposed to Python code.
+    PyObject *self = __self__;
+    if (self != nullptr) {
+      int ref_count = Py_REFCNT(self);
+      assert(ref_count > 0);
+      if (ref_count == 1) {
+        // The last reference to the Python wrapper is being held by us.
+        // Break the reference cycle and allow the object to go away.
+        if (!AsyncTask::unref()) {
+          PyObject_GC_UnTrack(self);
+          ((Dtool_PyInstDef *)self)->_memory_rules = false;
+          __self__ = nullptr;
+          Py_DECREF(self);
+
+          // Let the caller destroy the object.
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Cancels this task.
+ *
+ * If the task is a coroutine, this causes a CancelledError to be raised at
+ * the point where it is suspended, or where it next suspends.  If it is
+ * awaiting a future, that future is cancelled as well; use shield() to
+ * prevent that.  The coroutine may catch the exception in order to clean up
+ * or even to carry on, so it is not necessarily done when this returns.
+ *
+ * This only applies to a future that is being awaited.  A coroutine that is
+ * running in another thread, and that is blocking on the result() of a
+ * future, is not interrupted, nor is that future cancelled; the coroutine
+ * gets the CancelledError at its next await.
+ *
+ * If the task is not a coroutine, this is equivalent to remove().
  */
 bool PythonTask::
 cancel() {
   AsyncTaskManager *manager = _manager;
   if (manager != nullptr) {
-    nassertr(_chain->_manager == manager, false);
     if (task_cat.is_debug()) {
       task_cat.debug()
         << "Cancelling " << *this << "\n";
     }
 
-    bool must_cancel = true;
-    if (_fut_waiter != nullptr) {
-      // Cancel the future that this task is waiting on.  Note that we do this
-      // before grabbing the lock, since this operation may also grab it.  This
-      // means that _fut_waiter is only protected by the GIL.
+    // We need the GIL in order to look at the future that the task is waiting
+    // on.  Get it first, since we may not wait for it while holding the
+    // manager lock.
 #if defined(HAVE_THREADS) && !defined(SIMPLE_THREADS)
-      // Use PyGILState to protect this asynchronous call.
-      PyGILState_STATE gstate;
-      gstate = PyGILState_Ensure();
+    PyGILState_STATE gstate;
+    gstate = PyGILState_Ensure();
 #endif
 
-      // Shortcut for unextended AsyncFuture.
-      if (Py_TYPE(_fut_waiter) == (PyTypeObject *)&Dtool_AsyncFuture) {
-        AsyncFuture *fut = (AsyncFuture *)DtoolInstance_VOID_PTR(_fut_waiter);
-        if (!fut->done()) {
-          fut->cancel();
-        }
-        if (fut->done()) {
-          // We don't need this anymore.
-          Py_DECREF(_fut_waiter);
-          _fut_waiter = nullptr;
+    bool cancelled = false;
+    PyObject *fut_waiter = nullptr;
+    {
+      MutexHolder holder(manager->_lock);
+
+      AsyncTaskChain *chain = _chain;
+      nassertd(chain == nullptr || chain->_manager == manager) {
+        chain = nullptr;
+      }
+
+      if (chain == nullptr) {
+        // The task is not on a chain, see AsyncTask::remove().
+      }
+      else if (_state != S_awaiting && _generator == nullptr) {
+        // This is not a coroutine, so this is equivalent to remove().
+        cancelled = chain->do_remove(this, true);
+        if (!cancelled && task_cat.is_debug()) {
+          task_cat.debug()
+            << "  (unable to cancel " << *this << ")\n";
         }
       }
       else {
-        PyObject *result = PyObject_CallMethod(_fut_waiter, "cancel", nullptr);
-        Py_XDECREF(result);
+        if (_state == S_sleeping) {
+          // Don't make it wait out its delay before it gets the bad news.
+          chain->do_wake(this, true);
+        }
+
+        // Flag that a CancelledError needs to be delivered to the task.  Do
+        // this before we cancel the future that it is waiting on, since that
+        // may wake up the task in another thread right away.
+        //
+        // If the task is running right now, it may be about to start awaiting
+        // a future that we can't see yet.  In that case it will see the flag
+        // as soon as it does, and cancel that future by itself.
+        LightMutexHolder holder(_cancel_lock);
+        _must_cancel = true;
+        fut_waiter = Py_XNewRef(_fut_waiter);
+        cancelled = true;
       }
+    }
+
+    if (fut_waiter != nullptr) {
+      // Cancel the future that this task is waiting on.  Note that we do this
+      // without holding the manager lock, since this operation may also grab
+      // it.  If the future ignores the cancellation, the task remains waiting
+      // on it, and will get the CancelledError when it is eventually done.
+      cancel_fut_waiter(fut_waiter);
+      Py_DECREF(fut_waiter);
+    }
 
 #if defined(HAVE_THREADS) && !defined(SIMPLE_THREADS)
-      PyGILState_Release(gstate);
+    PyGILState_Release(gstate);
 #endif
-      // Keep _fut_waiter in any case, because we may need to cancel it again
-      // later if it ignores the cancellation.
-    }
-
-    MutexHolder holder(manager->_lock);
-    if (_state == S_awaiting) {
-      // Reactivate it so that it can receive a CancelledException.
-      if (must_cancel) {
-        _must_cancel = true;
-      }
-      _state = AsyncTask::S_active;
-      _chain->_active.push_back(this);
-      --_chain->_num_awaiting_tasks;
-      return true;
-    }
-    else if (must_cancel || _fut_waiter != nullptr) {
-      // We may be polling an external future, so we still need to throw a
-      // CancelledException and allow it to be caught.
-      if (must_cancel) {
-        _must_cancel = true;
-      }
-      return true;
-    }
-    else if (_chain->do_remove(this, true)) {
-      return true;
-    }
-    else {
-      if (task_cat.is_debug()) {
-        task_cat.debug()
-          << "  (unable to cancel " << *this << ")\n";
-      }
-      return false;
-    }
+    return cancelled;
   }
 
   return false;
@@ -496,6 +651,10 @@ do_task() {
   // Use PyGILState to protect this asynchronous call.
   PyGILState_STATE gstate;
   gstate = PyGILState_Ensure();
+
+  // Also release any references left over from threads that dropped them
+  // without holding the GIL; see unref().
+  do_deferred_unrefs();
 #endif
 
   DoneStatus result = do_python_task();
@@ -518,20 +677,37 @@ do_python_task() {
   // Are we waiting for a future to finish?  Short-circuit all the logic below
   // by simply calling done().
   {
-    PyObject *fut_waiter = _fut_waiter;
+    // Hold our own reference for the duration.
+    PyObject *fut_waiter = get_fut_waiter();
     if (fut_waiter != nullptr) {
       PyObject *is_done = PyObject_CallMethod(fut_waiter, "done", nullptr);
       if (is_done == nullptr) {
+        Py_DECREF(fut_waiter);
         return DS_interrupt;
       }
-      if (!PyObject_IsTrue(is_done)) {
-        // Nope, ask again next frame.
-        Py_DECREF(is_done);
-        return DS_cont;
-      }
+      bool done = PyObject_IsTrue(is_done);
       Py_DECREF(is_done);
+
+      if (!done) {
+        // Nope.  If this is one of our own futures, we are still on its list
+        // of waiting tasks, so we were woken up for some other reason and can
+        // go back to sleep.  Otherwise, we have to ask again next frame.  The
+        // latter is also the case if we are not on a chain, see below.
+        DoneStatus status = DS_cont;
+        if (_chain != nullptr && DtoolInstance_Check(fut_waiter)) {
+          AsyncFuture *fut = (AsyncFuture *)DtoolInstance_UPCAST(fut_waiter, Dtool_AsyncFuture);
+          if (fut != nullptr && !fut->done()) {
+            status = DS_await;
+          }
+        }
+        Py_DECREF(fut_waiter);
+        return status;
+      }
       Py_DECREF(fut_waiter);
-      _fut_waiter = nullptr;
+
+      // Only this thread can set it to something else, so we don't need to
+      // check whether it is still the same future.
+      Py_XDECREF(clear_fut_waiter());
     }
   }
 
@@ -539,9 +715,21 @@ do_python_task() {
     // We are calling the function directly.
     nassertr(_function != nullptr, DS_interrupt);
 
-    PyObject *args = get_args();
-    result = PythonThread::call_python_func(_function, args);
-    Py_DECREF(args);
+    size_t nargs = _args.size();
+    PyObject **args = (PyObject **)alloca(sizeof(PyObject *) * (nargs + 2)) + 1;
+    std::copy(_args.begin(), _args.end(), args);
+
+    if (_append_task) {
+      // Check whether we have a Python wrapper.  This is not the case if the
+      // object has been created by C++ and never been exposed to Python code.
+      if (__self__ == nullptr) {
+        // A __self__ instance does not exist, let's create one now.
+        ref();
+        __self__ = DTool_CreatePyInstance(this, Dtool_PythonTask, true, false);
+      }
+      args[nargs++] = __self__;
+    }
+    result = PythonThread::call_python_func(_function, args, nargs | PY_VECTORCALL_ARGUMENTS_OFFSET);
 
     if (result != nullptr && PyGen_Check(result)) {
       // The function has yielded a generator.  We will call into that
@@ -567,7 +755,7 @@ do_python_task() {
         Py_DECREF(str);
         Py_DECREF(str2);
       }
-      if (PyCoro_CheckExact(result)) {
+      if (PyObject_TypeCheck(result, &PyCoro_Type)) {
         // If a coroutine, am_await is possible but senseless, since we can
         // just call send(None) on the coroutine itself.
         _generator = result;
@@ -581,21 +769,34 @@ do_python_task() {
   }
 
   if (_generator != nullptr) {
-    if (!_must_cancel) {
+    // Check and clear the flag in one step, so that a cancel() that comes in
+    // right after this is not lost, but results in another CancelledError.
+    if (!take_cancel()) {
       // We are calling a generator.  Use "send" rather than PyIter_Next since
       // we need to be able to read the value from a StopIteration exception.
       PyObject *func = PyObject_GetAttrString(_generator, "send");
-      nassertr(func != nullptr, DS_interrupt);
-      result = PyObject_CallOneArg(func, Py_None);
-      Py_DECREF(func);
+      if (func != nullptr) {
+        result = PyObject_CallOneArg(func, Py_None);
+        Py_DECREF(func);
+      } else {
+        // It has no send(), just call next() directly.
+        nassertr(Py_TYPE(_generator)->tp_iternext != nullptr, DS_interrupt);
+        PyErr_Clear();
+        result = Py_TYPE(_generator)->tp_iternext(_generator);
+      }
     } else {
       // Throw a CancelledError into the generator.
-      _must_cancel = false;
-      PyObject *exc = PyObject_CallNoArgs(Extension<AsyncFuture>::get_cancelled_error_type());
-      PyObject *func = PyObject_GetAttrString(_generator, "throw");
-      result = PyObject_CallFunctionObjArgs(func, exc, nullptr);
-      Py_DECREF(func);
-      Py_DECREF(exc);
+      PyObject *exc_type = Extension<AsyncFuture>::get_cancelled_error_type();
+      result = throw_into_generator(PyObject_CallNoArgs(exc_type));
+    }
+
+    // Catch a generator trying to yield itself.  This doesn't detect deeper
+    // circular loops yet.
+    while (result != nullptr && DtoolInstance_Check(result) &&
+           (AsyncFuture *)DtoolInstance_UPCAST(result, Dtool_AsyncFuture) == (AsyncFuture *)this) {
+      Py_DECREF(result);
+      PyObject *exc = PyObject_CallFunction(PyExc_RuntimeError, "s", "a task cannot await itself");
+      result = throw_into_generator(exc);
     }
 
     if (result == nullptr) {
@@ -605,13 +806,30 @@ do_python_task() {
       Py_DECREF(_generator);
       _generator = nullptr;
 
+#if PY_VERSION_HEX >= 0x030D0000 // Python 3.13
+      // Python 3.13 does not support _PyGen_FetchStopIterationValue anymore.
+      if (PyErr_ExceptionMatches(PyExc_StopIteration)) {
+        PyObject *exc = PyErr_GetRaisedException();
+        result = ((PyStopIterationObject *)exc)->value;
+        if (result == nullptr) {
+          result = Py_None;
+        }
+        result = Py_NewRef(result);
+        Py_DECREF(exc);
+#else
       if (_PyGen_FetchStopIterationValue(&result) == 0) {
+#endif
         PyErr_Clear();
 
-        if (_must_cancel) {
+        if (take_cancel()) {
           // Task was cancelled right before finishing.  Make sure it is not
           // getting rerun or marked as successfully completed.
-          _state = S_servicing_removed;
+          if (task_cat.is_debug()) {
+            task_cat.debug()
+              << *this << " was cancelled right before it finished.\n";
+          }
+          Py_DECREF(result);
+          return DS_cancel;
         }
 
         // If we passed a coroutine into the task, eg. something like:
@@ -637,9 +855,8 @@ do_python_task() {
           task_cat.debug()
             << *this << " was cancelled and did not catch CancelledError.\n";
         }
-        _state = S_servicing_removed;
         PyErr_Clear();
-        return DS_done;
+        return DS_cancel;
 
       } else if (_function == nullptr) {
         // We got an exception.  If this is a scheduled coroutine, we will
@@ -652,7 +869,7 @@ do_python_task() {
         _retrieved_exception = false;
 
         if (task_cat.is_debug()) {
-          if (_exception != nullptr && Py_TYPE(_exception) == &PyType_Type) {
+          if (_exception != nullptr && Py_IS_TYPE(_exception, &PyType_Type)) {
             task_cat.debug()
               << *this << " received " << ((PyTypeObject *)_exception)->tp_name << " from coroutine.\n";
           } else {
@@ -668,7 +885,7 @@ do_python_task() {
       }
 
     } else if (result == Py_None) {
-      // Bare yield means to continue next frame.
+      // Bare yield from a coroutine means to continue next frame.
       Py_DECREF(result);
       return DS_cont;
 
@@ -677,19 +894,48 @@ do_python_task() {
       AsyncFuture *fut = (AsyncFuture *)DtoolInstance_UPCAST(result, Dtool_AsyncFuture);
       if (fut != nullptr) {
         // Suspend execution of this task until this other task has completed.
-        if (fut != (AsyncFuture *)this && !fut->done()) {
+        DoneStatus status = DS_await;
+        if (fut->done()) {
+          // It was completed after it was yielded to us (or a generator
+          // yielded a future that was already done).  There is nothing to
+          // wait for and nobody would wake us up, so just continue at the
+          // next opportunity.
+          if (task_cat.is_debug()) {
+            task_cat.debug()
+              << *this << " would await <" << *fut << ">, were it not already done.\n";
+          }
+          Py_DECREF(result);
+          return DS_cont;
+        }
+        else {
           if (fut->is_task()) {
             // This is actually a task, do we need to schedule it with the
             // manager?  This allows doing something like
             //   await Task.pause(1.0)
             // directly instead of having to do:
             //   await taskMgr.add(Task.pause(1.0))
+            // The task may be finishing in another thread right now, so we
+            // can't use is_alive() to decide this.
             AsyncTask *task = (AsyncTask *)fut;
-            if (!task->is_alive()) {
-              _manager->add(task);
+            MutexHolder holder(_manager->_lock);
+            if (task->_state == AsyncTask::S_inactive &&
+                task->_manager == nullptr &&
+                !task->done()) {
+              _manager->do_add(task);
             }
           }
-          if (fut->add_waiting_task(this)) {
+          if (_chain == nullptr) {
+            // We are not on a chain of our own, but running inside an
+            // AsyncTaskSequence.  That is what would have to be woken up when
+            // the future is done, but the future has no way to find it from
+            // us, so we check on the future every frame instead.
+            if (task_cat.is_debug()) {
+              task_cat.debug()
+                << *this << " is now polling <" << *fut << ">.\n";
+            }
+            status = DS_cont;
+          }
+          else if (fut->add_waiting_task(this)) {
             if (task_cat.is_debug()) {
               task_cat.debug()
                 << *this << " is now awaiting <" << *fut << ">.\n";
@@ -703,16 +949,16 @@ do_python_task() {
             Py_DECREF(result);
             return DS_cont;
           }
-        } else {
-          // This is an error.  If we wanted to be fancier we could also
-          // detect deeper circular dependencies.
-          task_cat.error()
-            << *this << " cannot await itself\n";
         }
         // Store the Python object in case we need to cancel it (it may be a
         // subclass of AsyncFuture that overrides cancel() from Python)
-        _fut_waiter = result;
-        return DS_await;
+        set_fut_waiter(result);
+        if (PyErr_Occurred()) {
+          // We were cancelled while we were running, and the future raised an
+          // exception when that was passed on to it.
+          return DS_interrupt;
+        }
+        return status;
       }
     } else {
       // We are waiting for a non-Panda future to finish.  We currently
@@ -734,7 +980,11 @@ do_python_task() {
             << *this << " is now polling " << PyUnicode_AsUTF8(str) << ".done()\n";
           Py_DECREF(str);
         }
-        _fut_waiter = result;
+        Py_DECREF(fut_done);
+        set_fut_waiter(result);
+        if (PyErr_Occurred()) {
+          return DS_interrupt;
+        }
         return DS_cont;
       }
       PyErr_Clear();
@@ -769,13 +1019,14 @@ do_python_task() {
     case DS_again:
       Py_XDECREF(_generator);
       _generator = nullptr;
-      // Fall through.
+      [[fallthrough]];
 
     case DS_done:
     case DS_cont:
     case DS_pickup:
     case DS_exit:
     case DS_pause:
+    case DS_cancel:
       // Legitimate value.
       Py_DECREF(result);
       return (DoneStatus) retval;
@@ -796,7 +1047,7 @@ do_python_task() {
   PyMethodDef *meth = nullptr;
   if (PyCFunction_Check(result)) {
     meth = ((PyCFunctionObject *)result)->m_ml;
-  } else if (Py_TYPE(result) == &PyMethodDescr_Type) {
+  } else if (Py_IS_TYPE(result, &PyMethodDescr_Type)) {
     meth = ((PyMethodDescrObject *)result)->d_method;
   }
 
@@ -838,10 +1089,8 @@ upon_birth(AsyncTaskManager *manager) {
  * task has been removed because it exited normally (returning DS_done), or
  * false if it was removed for some other reason (e.g.
  * AsyncTaskManager::remove()).  By the time this method is called, _manager
- * has been cleared, so the parameter manager indicates the original
+ * may have been cleared, so the parameter manager indicates the original
  * AsyncTaskManager that owned this task.
- *
- * The normal behavior is to throw the done_event only if clean_exit is true.
  *
  * This function is called with the lock *not* held.
  */
@@ -849,21 +1098,25 @@ void PythonTask::
 upon_death(AsyncTaskManager *manager, bool clean_exit) {
   AsyncTask::upon_death(manager, clean_exit);
 
+  // A cancellation that was never delivered is no longer of interest.
+  take_cancel();
+
   // If we were polling something when we were removed, get rid of it.
   //TODO: should we call cancel() on it?
-  if (_fut_waiter != nullptr) {
-    Py_DECREF(_fut_waiter);
-    _fut_waiter = nullptr;
-  }
-
-  if (_upon_death != Py_None) {
+  PyObject *fut_waiter = clear_fut_waiter();
+  if (fut_waiter != nullptr || _upon_death != Py_None) {
 #if defined(HAVE_THREADS) && !defined(SIMPLE_THREADS)
-    // Use PyGILState to protect this asynchronous call.
     PyGILState_STATE gstate;
     gstate = PyGILState_Ensure();
 #endif
 
-    call_function(_upon_death);
+    if (fut_waiter != nullptr) {
+      Py_DECREF(fut_waiter);
+    }
+
+    if (_upon_death != Py_None) {
+      call_function(_upon_death);
+    }
 
 #if defined(HAVE_THREADS) && !defined(SIMPLE_THREADS)
     PyGILState_Release(gstate);
@@ -942,11 +1195,91 @@ call_owner_method(const char *method_name) {
 void PythonTask::
 call_function(PyObject *function) {
   if (function != Py_None) {
-    this->ref();
-    PyObject *self = DTool_CreatePyInstance(this, Dtool_PythonTask, true, false);
-    PyObject *result = PyObject_CallOneArg(function, self);
+    // Check whether we have a Python wrapper.  This is not the case if the
+    // object has been created by C++ and never been exposed to Python code.
+    if (__self__ == nullptr) {
+      // A __self__ instance does not exist, let's create one now.
+      this->ref();
+      __self__ = DTool_CreatePyInstance(this, Dtool_PythonTask, true, false);
+    }
+
+    PyObject *result = PyObject_CallOneArg(function, __self__);
     Py_XDECREF(result);
-    Py_DECREF(self);
+  }
+}
+
+/**
+ * Throws the given exception into the generator, returning the next value it
+ * yields, or null with an exception set if it did not yield again.  Steals a
+ * reference to the exception.
+ */
+PyObject *PythonTask::
+throw_into_generator(PyObject *exc) {
+  if (exc == nullptr) {
+    return nullptr;
+  }
+
+  PyObject *result = nullptr;
+  PyObject *func = PyObject_GetAttrString(_generator, "throw");
+  if (func != nullptr) {
+    result = PyObject_CallOneArg(func, exc);
+    Py_DECREF(func);
+  } else {
+    // If it has no throw(), assume it propagated the exception.
+    PyErr_Clear();
+    PyErr_SetObject((PyObject *)Py_TYPE(exc), exc);
+  }
+  Py_DECREF(exc);
+  return result;
+}
+
+/**
+ * Records the future that this task is about to wait on, stealing a reference
+ * to it.  If the task has been cancelled since it was last able to notice,
+ * the future is cancelled right away, which may leave a Python exception set.
+ *
+ * The GIL must be held, but the manager lock must not be.
+ */
+void PythonTask::
+set_fut_waiter(PyObject *fut_waiter) {
+  PyObject *old_waiter;
+  bool must_cancel;
+  {
+    LightMutexHolder holder(_cancel_lock);
+    old_waiter = std::exchange(_fut_waiter, fut_waiter);
+    must_cancel = _must_cancel;
+    if (must_cancel) {
+      // Our own reference, since we no longer own the one we were passed.
+      Py_INCREF(fut_waiter);
+    }
+  }
+  nassertd(old_waiter == nullptr) {
+    Py_DECREF(old_waiter);
+  }
+
+  if (must_cancel) {
+    cancel_fut_waiter(fut_waiter);
+    Py_DECREF(fut_waiter);
+  }
+}
+
+/**
+ * Cancels the given future, which a task was waiting on.  The GIL must be
+ * held, but the manager lock must not be, since cancelling the future may
+ * grab it.
+ */
+void PythonTask::
+cancel_fut_waiter(PyObject *fut_waiter) {
+  // Shortcut for unextended AsyncFuture.
+  if (Py_IS_TYPE(fut_waiter, Dtool_GetPyTypeObject(&Dtool_AsyncFuture))) {
+    AsyncFuture *fut = (AsyncFuture *)DtoolInstance_VOID_PTR(fut_waiter);
+    if (!fut->done()) {
+      fut->cancel();
+    }
+  }
+  else {
+    PyObject *result = PyObject_CallMethod(fut_waiter, "cancel", nullptr);
+    Py_XDECREF(result);
   }
 }
 

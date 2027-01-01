@@ -40,28 +40,38 @@ set_shader_inputs(PyObject *args, PyObject *kwargs) const {
     Dtool_Raise_TypeError("ShaderAttrib.set_shader_inputs takes only keyword arguments");
     return nullptr;
   }
+  if (kwargs == nullptr) {
+    // Nothing to do.
+    return _this;
+  }
 
   ShaderAttrib *attrib = new ShaderAttrib(*_this);
 
   PyObject *key, *value;
   Py_ssize_t pos = 0;
 
+  Py_BEGIN_CRITICAL_SECTION(kwargs);
   while (PyDict_Next(kwargs, &pos, &key, &value)) {
     char *buffer;
     Py_ssize_t length;
     buffer = (char *)PyUnicode_AsUTF8AndSize(key, &length);
     if (buffer == nullptr) {
       Dtool_Raise_TypeError("ShaderAttrib.set_shader_inputs accepts only string keywords");
-      delete attrib;
-      return nullptr;
+      break;
     }
 
     CPT_InternalName name(std::string(buffer, length));
     ShaderInput &input = attrib->_inputs[name];
     invoke_extension(&input).__init__(std::move(name), value);
   }
+  Py_END_CRITICAL_SECTION();
 
-  return ShaderAttrib::return_new(attrib);
+  if (!PyErr_Occurred()) {
+    return ShaderAttrib::return_new(attrib);
+  } else {
+    delete attrib;
+    return nullptr;
+  }
 }
 
 #endif  // HAVE_PYTHON

@@ -20,8 +20,8 @@ TypeHandle GenericAsyncTask::_type_handle;
  *
  */
 GenericAsyncTask::
-GenericAsyncTask(const std::string &name) :
-  AsyncTask(name)
+GenericAsyncTask(std::string name) :
+  AsyncTask(std::move(name))
 {
   _function = nullptr;
   _upon_birth = nullptr;
@@ -33,8 +33,8 @@ GenericAsyncTask(const std::string &name) :
  *
  */
 GenericAsyncTask::
-GenericAsyncTask(const std::string &name, GenericAsyncTask::TaskFunc *function, void *user_data) :
-  AsyncTask(name),
+GenericAsyncTask(std::string name, GenericAsyncTask::TaskFunc *function, void *user_data) :
+  AsyncTask(std::move(name)),
   _function(function),
   _user_data(user_data)
 {
@@ -86,10 +86,8 @@ upon_birth(AsyncTaskManager *manager) {
  * task has been removed because it exited normally (returning DS_done), or
  * false if it was removed for some other reason (e.g.
  * AsyncTaskManager::remove()).  By the time this method is called, _manager
- * has been cleared, so the parameter manager indicates the original
+ * may have been cleared, so the parameter manager indicates the original
  * AsyncTaskManager that owned this task.
- *
- * The normal behavior is to throw the done_event only if clean_exit is true.
  *
  * This function is called with the lock *not* held.
  */

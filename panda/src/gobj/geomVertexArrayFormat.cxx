@@ -23,7 +23,6 @@
 
 using std::max;
 using std::min;
-using std::move;
 
 GeomVertexArrayFormat::Registry *GeomVertexArrayFormat::_registry = nullptr;
 TypeHandle GeomVertexArrayFormat::_type_handle;
@@ -56,7 +55,7 @@ GeomVertexArrayFormat(CPT_InternalName name0, int num_components0,
   _divisor(0),
   _columns_unsorted(false)
 {
-  add_column(move(name0), num_components0, numeric_type0, contents0);
+  add_column(std::move(name0), num_components0, numeric_type0, contents0);
 }
 
 /**
@@ -76,8 +75,8 @@ GeomVertexArrayFormat(CPT_InternalName name0, int num_components0,
   _divisor(0),
   _columns_unsorted(false)
 {
-  add_column(move(name0), num_components0, numeric_type0, contents0);
-  add_column(move(name1), num_components1, numeric_type1, contents1);
+  add_column(std::move(name0), num_components0, numeric_type0, contents0);
+  add_column(std::move(name1), num_components1, numeric_type1, contents1);
 }
 
 /**
@@ -100,9 +99,9 @@ GeomVertexArrayFormat(CPT_InternalName name0, int num_components0,
   _divisor(0),
   _columns_unsorted(false)
 {
-  add_column(move(name0), num_components0, numeric_type0, contents0);
-  add_column(move(name1), num_components1, numeric_type1, contents1);
-  add_column(move(name2), num_components2, numeric_type2, contents2);
+  add_column(std::move(name0), num_components0, numeric_type0, contents0);
+  add_column(std::move(name1), num_components1, numeric_type1, contents1);
+  add_column(std::move(name2), num_components2, numeric_type2, contents2);
 }
 
 /**
@@ -128,10 +127,10 @@ GeomVertexArrayFormat(CPT_InternalName name0, int num_components0,
   _divisor(0),
   _columns_unsorted(false)
 {
-  add_column(move(name0), num_components0, numeric_type0, contents0);
-  add_column(move(name1), num_components1, numeric_type1, contents1);
-  add_column(move(name2), num_components2, numeric_type2, contents2);
-  add_column(move(name3), num_components3, numeric_type3, contents3);
+  add_column(std::move(name0), num_components0, numeric_type0, contents0);
+  add_column(std::move(name1), num_components1, numeric_type1, contents1);
+  add_column(std::move(name2), num_components2, numeric_type2, contents2);
+  add_column(std::move(name3), num_components3, numeric_type3, contents3);
 }
 
 /**
@@ -223,7 +222,7 @@ add_column(CPT_InternalName name, int num_components,
     start = _total_bytes;
   }
 
-  return add_column(GeomVertexColumn(move(name), num_components, numeric_type, contents,
+  return add_column(GeomVertexColumn(std::move(name), num_components, numeric_type, contents,
                                      start, column_alignment));
 }
 
@@ -552,12 +551,17 @@ get_format_string(bool pad) const {
   }
 
   // Synthesize the format string.
-  char *fmt = (char*) malloc(row_size + 1);
-  memset((void*) fmt, 0, row_size + 1);
+  char *fmt = (char *)alloca(row_size + 1);
+  memset((void *)fmt, 0, row_size + 1);
   int fi = 0;
   int offset = 0;
 
   for (const GeomVertexColumn *column : _columns) {
+    if (column->get_start() < offset) {
+      // Overlaps the previous column; can't be represented.
+      continue;
+    }
+
     if (offset < column->get_start()) {
       // Add padding bytes to fill the gap.
       int pad = column->get_start() - offset;
@@ -567,6 +571,7 @@ get_format_string(bool pad) const {
     }
 
     char fmt_code = 'x';
+    int num_components = column->get_num_components();
     switch (column->get_numeric_type()) {
     case NT_uint8:
       fmt_code = 'B';
@@ -579,6 +584,7 @@ get_format_string(bool pad) const {
     case NT_uint32:
     case NT_packed_dcba:
     case NT_packed_dabc:
+    case NT_packed_ufloat:
       fmt_code = 'I';
       break;
 
@@ -605,22 +611,21 @@ get_format_string(bool pad) const {
     default:
       gobj_cat.error()
         << "Unknown numeric type " << column->get_numeric_type() << "!\n";
-      return nullptr;
+      num_components *= column->get_component_bytes();
     }
-    memset((void*) (fmt + fi), fmt_code, column->get_num_components());
+    memset((void*) (fmt + fi), fmt_code, num_components);
     offset += column->get_total_bytes();
-    fi += column->get_num_components();
+    fi += num_components;
   }
 
   if (offset < row_size) {
     // Add padding bytes.
     int pad = row_size - offset;
-    memset((void*) (fmt + fi), 'x', pad);
+    memset((void *)(fmt + fi), 'x', pad);
+    fi += pad;
   }
 
-  std::string fmt_string (fmt);
-  free(fmt);
-  return fmt_string;
+  return std::string(fmt, (size_t)fi);
 }
 
 /**
@@ -755,10 +760,63 @@ int GeomVertexArrayFormat::
 complete_pointers(TypedWritable **p_list, BamReader *manager) {
   int pi = TypedWritableReferenceCount::complete_pointers(p_list, manager);
 
+  int max_column_end = 0;
   Columns::iterator ci;
-  for (ci = _columns.begin(); ci != _columns.end(); ++ci) {
+  for (ci = _columns.begin(); ci != _columns.end();) {
     GeomVertexColumn *column = (*ci);
     pi += column->complete_pointers(p_list + pi, manager);
+
+    if (!column->is_valid()) {
+      gobj_cat.error()
+        << "Dropping invalid column from vertex array format: "
+        << *column << "\n";
+      ci = _columns.erase(ci);
+      delete column;
+      continue;
+    }
+
+    if (column->get_start() + column->get_total_bytes() > _stride &&
+        column->get_contents() == C_matrix &&
+        column->get_element_stride() > 0 &&
+        column->get_start() + column->get_element_stride() <= _stride) {
+      // The bam file doesn't store num_elements, so setup() assumes a square
+      // matrix.  A non-square matrix (eg. 4 components x 3 elements) would
+      // then appear to exceed the stride; recover it by clamping the number
+      // of elements to what actually fits in the row.
+      int num_elements = (_stride - column->get_start()) / column->get_element_stride();
+      if (gobj_cat.is_debug()) {
+        gobj_cat.debug()
+          << "Reducing number of elements of matrix column " << *column
+          << " from " << column->_num_elements << " to " << num_elements
+          << " to fit vertex array format stride " << _stride << "\n";
+      }
+      column->_num_elements = num_elements;
+      column->_total_bytes = column->_element_stride * num_elements;
+    }
+
+    if (column->get_start() + column->get_total_bytes() > _stride) {
+      gobj_cat.error()
+        << "Dropping column with start " << column->get_start()
+        << " and size " << column->get_total_bytes()
+        << " which exceeds vertex array format stride " << _stride
+        << ": " << *column << "\n";
+      ci = _columns.erase(ci);
+      delete column;
+    }
+    else {
+      max_column_end = max(max_column_end, column->get_start() + column->get_total_bytes());
+      ++ci;
+    }
+  }
+
+  // Make sure that _total_bytes covers all remaining columns and doesn't
+  // exceed the stride.
+  int total_bytes = max(min(_total_bytes, _stride), max_column_end);
+  if (total_bytes != _total_bytes) {
+    gobj_cat.warning()
+      << "Adjusting total_bytes of vertex array format from " << _total_bytes
+      << " to " << total_bytes << " (stride " << _stride << ")\n";
+    _total_bytes = total_bytes;
   }
 
   return pi;
@@ -809,6 +867,10 @@ void GeomVertexArrayFormat::
 fillin(DatagramIterator &scan, BamReader *manager) {
   TypedWritableReferenceCount::fillin(scan, manager);
   nassertv(!_is_registered);
+
+  if (!manager->expect_remaining_size(scan, 5)) {
+    return;
+  }
 
   _stride = scan.get_uint16();
   _total_bytes = scan.get_uint16();
